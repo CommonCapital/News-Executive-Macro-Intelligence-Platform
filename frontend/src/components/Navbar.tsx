@@ -20,7 +20,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         <div className="brand-icon">
           <Globe size={22} />
         </div>
-        <span>MuseData News</span>
+        <span>News Aggregator</span>
       </div>
 
       <div className="nav-controls">

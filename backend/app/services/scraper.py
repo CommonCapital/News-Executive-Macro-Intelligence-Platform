@@ -12,8 +12,13 @@ from sqlalchemy.future import select
 from textblob import TextBlob
 from app.models import Article
 from typing import List, Dict, Any
+from app.config import settings
+import redis.asyncio as redis
+import json
 
 logger = logging.getLogger(__name__)
+
+redis_client = redis.from_url(settings.REDIS_URL, decode_responses=True)
 
 RSS_FEEDS = [
     {"url": "http://feeds.bbci.co.uk/news/world/rss.xml", "source": "BBC World", "default_cat": "geopolitics"},
@@ -258,63 +263,76 @@ async def fetch_rss_feeds() -> List[Dict[str, Any]]:
                 logger.warning(f"Error fetching RSS feed {feed['url']}: {e}")
     return articles
 
-async def seed_initial_articles(db: AsyncSession):
-    result = await db.execute(select(Article).limit(1))
-    existing = result.scalars().first()
-
-    if existing:
-        logger.info("Database already populated. Adding missing premium synthetic articles if needed...")
-        # Check if new synthetic articles are in DB
-        for item in SYNTHETIC_NEWS[:5]:  # The new NYT/WSJ/Bloomberg ones
-            res = await db.execute(select(Article).where(Article.url == item["url"]))
-            if not res.scalars().first():
-                analysis = analyze_text(item["title"], item["summary"])
-                article_obj = Article(
-                    title=item["title"],
-                    summary=item["summary"],
-                    full_text=item["full_text"],
-                    url=item["url"],
-                    source=item["source"],
-                    category=item["category"],
-                    published_at=datetime.now(timezone.utc),
-                    sentiment=analysis["sentiment"],
-                    sentiment_score=analysis["sentiment_score"],
-                    impact_level=analysis["impact_level"],
-                    entities=item.get("entities", analysis["entities"]),
-                    is_bookmarked=False,
-                    views=25 + (len(item["title"]) % 50) * 12
-                )
-                db.add(article_obj)
-        await db.commit()
-        return
-
-    logger.info("Database empty. Seeding initial synthetic and RSS articles...")
-    
-    for item in SYNTHETIC_NEWS:
-        analysis = analyze_text(item["title"], item["summary"])
-        article_obj = Article(
-            title=item["title"],
-            summary=item["summary"],
-            full_text=item["full_text"],
-            url=item["url"],
-            source=item["source"],
-            category=item["category"],
-            published_at=datetime.now(timezone.utc),
-            sentiment=analysis["sentiment"],
-            sentiment_score=analysis["sentiment_score"],
-            impact_level=analysis["impact_level"],
-            entities=item.get("entities", analysis["entities"]),
-            is_bookmarked=False,
-            views=12 + (len(item["title"]) % 50) * 8
-        )
-        db.add(article_obj)
-    
-    rss_articles = await fetch_rss_feeds()
+async def scrape_and_store_articles(db: AsyncSession) -> int:
+    logger.info("Executing live RSS feed sweep...")
+    try:
+        rss_articles = await fetch_rss_feeds()
+    except Exception as e:
+        logger.error(f"Error fetching RSS feeds: {e}")
+        return 0
+        
+    inserted_count = 0
+    inserted_articles = []
     for item in rss_articles:
         res = await db.execute(select(Article).where(Article.url == item["url"]))
         if not res.scalars().first():
             art = Article(**item)
             db.add(art)
+            inserted_articles.append(art)
+            inserted_count += 1
 
+    if inserted_count > 0:
+        await db.commit()
+        logger.info(f"Successfully stored {inserted_count} new articles.")
+        
+        # Publish to Redis Pub/Sub in reverse order (oldest first so newest appears on top)
+        for art in reversed(inserted_articles):
+            entity_list = [e.strip() for e in art.entities.split(",")] if art.entities and art.entities != "Global" else []
+            article_dict = {
+                "id": art.id,
+                "title": art.title,
+                "summary": art.summary,
+                "full_text": art.full_text,
+                "url": art.url,
+                "source": art.source,
+                "category": art.category,
+                "published_at": art.published_at.isoformat() if art.published_at else None,
+                "sentiment": art.sentiment,
+                "sentiment_score": art.sentiment_score,
+                "impact_level": art.impact_level,
+                "entities": art.entities,
+                "is_bookmarked": art.is_bookmarked,
+                "views": art.views,
+                "entity_list": entity_list
+            }
+            try:
+                await redis_client.publish("news:updates", json.dumps(article_dict))
+                logger.info(f"Published real-time article to Redis news:updates: {art.title[:40]}...")
+            except Exception as re:
+                logger.warning(f"Failed to publish to Redis: {re}")
+    else:
+        logger.info("No new articles to store.")
+        
+    return inserted_count
+
+async def seed_initial_articles(db: AsyncSession):
+    # Purge synthetic dummy articles from the database to ensure the platform is "fully real"
+    logger.info("Purging any existing synthetic dummy articles from the database...")
+    from sqlalchemy import delete
+    result = await db.execute(delete(Article).where(Article.url.like("https://simnews.org%")))
     await db.commit()
-    logger.info("Initial seeding completed successfully.")
+    deleted_count = result.rowcount
+    if deleted_count > 0:
+        logger.info(f"Purged {deleted_count} synthetic articles from database.")
+
+    # Check if we have any articles left (which should be real RSS ones)
+    res = await db.execute(select(Article).limit(1))
+    existing = res.scalars().first()
+
+    if not existing:
+        logger.info("Database empty of real articles. Seeding initial RSS feed articles...")
+        inserted = await scrape_and_store_articles(db)
+        logger.info(f"Initial seeding completed. Ingested {inserted} real RSS articles.")
+    else:
+        logger.info("Database already contains real articles.")
+

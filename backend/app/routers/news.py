@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import or_, desc
@@ -6,9 +6,24 @@ from typing import List, Optional
 from app.database import get_db
 from app.models import Article
 from app.schemas import ArticleResponse
-from app.services.scraper import fetch_rss_feeds
+from app.services.scraper import scrape_and_store_articles
 
 router = APIRouter(prefix="/api/news", tags=["News"])
+
+active_connections = set()
+
+@router.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    active_connections.add(websocket)
+    try:
+        while True:
+            # Maintain connection, discard client input for now
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        active_connections.discard(websocket)
+    except Exception:
+        active_connections.discard(websocket)
 
 @router.get("", response_model=List[ArticleResponse])
 async def get_articles(
@@ -91,17 +106,5 @@ async def toggle_bookmark(article_id: int, db: AsyncSession = Depends(get_db)):
 
 @router.post("/refresh", response_model=dict)
 async def refresh_news_feeds(db: AsyncSession = Depends(get_db)):
-    new_articles = await fetch_rss_feeds()
-    inserted_count = 0
-
-    for item in new_articles:
-        res = await db.execute(select(Article).where(Article.url == item["url"]))
-        if not res.scalars().first():
-            art = Article(**item)
-            db.add(art)
-            inserted_count += 1
-
-    if inserted_count > 0:
-        await db.commit()
-
+    inserted_count = await scrape_and_store_articles(db)
     return {"status": "success", "inserted_count": inserted_count}

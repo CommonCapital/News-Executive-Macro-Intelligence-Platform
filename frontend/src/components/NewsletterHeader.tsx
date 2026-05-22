@@ -19,7 +19,7 @@ export const NewsletterHeader: React.FC<NewsletterHeaderProps> = ({ articles }) 
   return (
     <div className="newsletter-masthead">
       <div className="newsletter-subtitle">The Executive Global Macro Digest</div>
-      <h1 className="newsletter-title">MuseData News</h1>
+      <h1 className="newsletter-title">News Aggregator</h1>
       <div className="newsletter-meta">
         <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Calendar size={15} /> {today}</span>
         <span>•</span>

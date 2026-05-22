@@ -70,6 +70,59 @@ export const App: React.FC = () => {
     return () => clearTimeout(timer);
   }, [fetchArticles]);
 
+  useEffect(() => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/api/news/ws`;
+    
+    console.log('[WebSocket] Connecting to real-time stream:', wsUrl);
+    let ws = new WebSocket(wsUrl);
+    let reconnectTimeout: any;
+
+    const connect = () => {
+      ws.onopen = () => {
+        console.log('[WebSocket] Persistent real-time connection established.');
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const newArticle = JSON.parse(event.data);
+          console.log('[WebSocket] Received real-time breaking story:', newArticle);
+          
+          setArticles((prev) => {
+            if (prev.some((art) => art.id === newArticle.id || art.url === newArticle.url)) {
+              return prev;
+            }
+            return [newArticle, ...prev];
+          });
+          
+          fetchStats();
+          showToast(`⚡ BREAKING: [${newArticle.source}] ${newArticle.title}`);
+        } catch (err) {
+          console.error('[WebSocket] Failed to parse message payload:', err);
+        }
+      };
+
+      ws.onerror = (err) => {
+        console.error('[WebSocket] Error encountered:', err);
+      };
+
+      ws.onclose = () => {
+        console.warn('[WebSocket] Connection closed. Attempting reconnect in 5s...');
+        reconnectTimeout = setTimeout(() => {
+          ws = new WebSocket(wsUrl);
+          connect();
+        }, 5000);
+      };
+    };
+
+    connect();
+
+    return () => {
+      ws.close();
+      clearTimeout(reconnectTimeout);
+    };
+  }, []);
+
   const handleUpdateFilter = (key: keyof FilterState, value: any) => {
     setFilters((prev) => ({ ...prev, [key]: value }));
   };
